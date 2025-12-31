@@ -1,31 +1,33 @@
 use std::{
+    cell::RefCell,
     collections::{hash_map::Entry, HashMap},
     future::Future,
     io::ErrorKind,
     net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    rc::Rc,
+    sync::{mpsc, Mutex, OnceLock},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
 use mio::{Events, Interest, Registry, Token};
 
 pub(crate) struct Task {
-    future: Mutex<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
+    future: RefCell<Pin<Box<dyn Future<Output = ()> + 'static>>>,
     spawner: Spawner,
 }
 
 pub struct Executor {
-    ready_queue: mpsc::Receiver<Arc<Task>>,
+    ready_queue: mpsc::Receiver<Rc<Task>>,
 }
 
 impl Executor {
     pub fn run(&self) {
         while let Ok(task) = self.ready_queue.recv() {
-            let mut future = task.future.lock().unwrap();
+            let mut future = task.future.borrow_mut();
 
             // make a context (explained later)
-            let waker = Arc::clone(&task).waker();
+            let waker = Rc::clone(&task).waker();
             let mut context = Context::from_waker(&waker);
 
             // Allow the future some CPU time to make progress
@@ -36,20 +38,20 @@ impl Executor {
 
 #[derive(Clone)]
 pub struct Spawner {
-    task_sender: mpsc::SyncSender<Arc<Task>>,
+    task_sender: mpsc::SyncSender<Rc<Task>>,
 }
 
 impl Spawner {
     pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        let task = Arc::new(Task {
-            future: Mutex::new(Box::pin(future)),
+        let task = Rc::new(Task {
+            future: RefCell::new(Box::pin(future)),
             spawner: self.clone(),
         });
 
         self.spawn_task(task)
     }
 
-    pub(crate) fn spawn_task(&self, task: Arc<Task>) {
+    pub(crate) fn spawn_task(&self, task: Rc<Task>) {
         self.task_sender.send(task).expect("too many tasks queued");
     }
 }
@@ -65,12 +67,12 @@ pub fn new_executor_spawner() -> (Executor, Spawner) {
 // -- WAKER
 
 fn clone(ptr: *const ()) -> RawWaker {
-    let original: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
+    let original: Rc<Task> = unsafe { Rc::from_raw(ptr as _) };
 
-    // Increment the inner counter of the arc.
+    // Increment the inner counter of the Rc.
     let cloned = original.clone();
 
-    // now forget the Arc<Task> so the refcount isn't decremented
+    // now forget the Rc<Task> so the refcount isn't decremented
     std::mem::forget(original);
     std::mem::forget(cloned);
 
@@ -78,31 +80,31 @@ fn clone(ptr: *const ()) -> RawWaker {
 }
 
 fn drop(ptr: *const ()) {
-    let _: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
+    let _: Rc<Task> = unsafe { Rc::from_raw(ptr as _) };
 }
 
 fn wake(ptr: *const ()) {
-    let arc: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
-    let spawner = arc.spawner.clone();
+    let rc: Rc<Task> = unsafe { Rc::from_raw(ptr as _) };
+    let spawner = rc.spawner.clone();
 
-    spawner.spawn_task(arc);
+    spawner.spawn_task(rc);
 }
 
 fn wake_by_ref(ptr: *const ()) {
-    let arc: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
+    let rc: Rc<Task> = unsafe { Rc::from_raw(ptr as _) };
 
-    arc.spawner.spawn_task(arc.clone());
+    rc.spawner.spawn_task(rc.clone());
 
-    // we don't actually have ownership of this arc value
-    // therefore we must not drop `arc`
-    std::mem::forget(arc)
+    // we don't actually have ownership of this rc value
+    // therefore we must not drop `rc`
+    std::mem::forget(rc)
 }
 
 impl Task {
     const WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
 
-    pub fn waker(self: Arc<Self>) -> Waker {
-        let opaque_ptr = Arc::into_raw(self) as *const ();
+    pub fn waker(self: Rc<Self>) -> Waker {
+        let opaque_ptr = Rc::into_raw(self) as *const ();
         let vtable = &Self::WAKER_VTABLE;
 
         unsafe { Waker::from_raw(RawWaker::new(opaque_ptr, vtable)) }
