@@ -120,24 +120,25 @@ pub enum Status {
 
 pub struct Reactor {
     poll: mio::Poll,
-    statuses: Mutex<HashMap<Token, Status>>,
+    statuses: RefCell<HashMap<Token, Status>>,
 }
 
 impl Reactor {
     pub fn get() -> &'static Self {
-        static REACTOR: OnceLock<Reactor> = OnceLock::new();
-
-        REACTOR.get_or_init(|| {
-            let poll = mio::Poll::new().unwrap();
-            Reactor {
-                poll,
-                statuses: Mutex::new(HashMap::new()),
-            }
-        })
+        thread_local! {
+            static REACTOR: Reactor = Reactor {
+                poll: mio::Poll::new().unwrap(),
+                statuses: RefCell::new(HashMap::new()),
+            };
+        }
+        // We use a small unsafe transmute to return a 'static ref.
+        // SAFETY: This is safe here because the Reactor lives as long as the thread,
+        // and we are only accessing it from this thread.
+        REACTOR.with(|r| unsafe { std::mem::transmute::<&Reactor, &'static Reactor>(r) })
     }
 
     pub fn poll(&self, token: Token, cx: &mut Context) -> Poll<std::io::Result<()>> {
-        let mut guard = self.statuses.lock().unwrap();
+        let mut guard = self.statuses.borrow_mut();
         match guard.entry(token) {
             Entry::Vacant(vacant) => {
                 vacant.insert(Status::Awaited(cx.waker().clone()));
@@ -178,7 +179,7 @@ fn run(mut poll: mio::Poll) -> ! {
         poll.poll(&mut events, None).unwrap();
 
         for event in &events {
-            let mut guard = reactor.statuses.lock().unwrap();
+            let mut guard = reactor.statuses.borrow_mut();
 
             let previous = guard.insert(event.token(), Status::Happened);
 
