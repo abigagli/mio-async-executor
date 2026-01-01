@@ -119,7 +119,7 @@ pub enum Status {
 }
 
 pub struct Reactor {
-    registry: Registry,
+    poll: mio::Poll,
     statuses: Mutex<HashMap<Token, Status>>,
 }
 
@@ -129,17 +129,10 @@ impl Reactor {
 
         REACTOR.get_or_init(|| {
             let poll = mio::Poll::new().unwrap();
-            let reactor = Reactor {
-                registry: poll.registry().try_clone().unwrap(),
+            Reactor {
+                poll,
                 statuses: Mutex::new(HashMap::new()),
-            };
-
-            std::thread::Builder::new()
-                .name("reactor".to_owned())
-                .spawn(|| run(poll))
-                .unwrap();
-
-            reactor
+            }
         })
     }
 
@@ -213,7 +206,7 @@ impl UdpSocket {
         let reactor = Reactor::get();
         let token = reactor.unique_token();
 
-        Reactor::get().registry.register(
+        Reactor::get().poll.registry().register(
             &mut socket,
             token,
             Interest::READABLE | Interest::WRITABLE,
@@ -249,6 +242,6 @@ impl UdpSocket {
 
 impl Drop for UdpSocket {
     fn drop(&mut self) {
-        let _ = Reactor::get().registry.deregister(&mut self.socket);
+        let _ = Reactor::get().poll.registry().deregister(&mut self.socket);
     }
 }
