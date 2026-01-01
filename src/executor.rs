@@ -6,11 +6,11 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
     rc::Rc,
-    sync::{mpsc, Mutex, OnceLock},
+    sync::mpsc,
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use mio::{Events, Interest, Registry, Token};
+use mio::{Events, Interest, Token};
 
 pub(crate) struct Task {
     future: RefCell<Pin<Box<dyn Future<Output = ()> + 'static>>>,
@@ -22,16 +22,31 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub fn run(&self) {
-        while let Ok(task) = self.ready_queue.recv() {
-            let mut future = task.future.borrow_mut();
+    pub fn run_single_threaded(&self) {
+        loop {
+            match self.ready_queue.try_recv() {
+                Ok(task) => {
+                    let mut future = task.future.borrow_mut();
 
-            // make a context (explained later)
-            let waker = Rc::clone(&task).waker();
-            let mut context = Context::from_waker(&waker);
+                    // make a context
+                    let waker = Rc::clone(&task).waker();
+                    let mut context = Context::from_waker(&waker);
 
-            // Allow the future some CPU time to make progress
-            let _ = future.as_mut().poll(&mut context);
+                    // Allow the future some CPU time to make progress
+                    let _ = future.as_mut().poll(&mut context);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Queue is empty, wait for I/O events to wake something up
+                    // This is a blocking poll, since we don't have any tasks ready to run
+                    // and we want to sleep until an event occurs, since there's nothing
+                    // else we have to do unless a new task is added to the queue.
+                    Reactor::get().poll_mio_events(true);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // All spawners are gone and no more tasks are ready
+                    break;
+                }
+            }
         }
     }
 }
@@ -141,23 +156,28 @@ impl Reactor {
         REACTOR.with(|r| unsafe { std::mem::transmute::<&Reactor, &'static Reactor>(r) })
     }
 
+    /// Checks if the event has already happened otherwise registers the waker with the reactor
+    /// When a socket calls Reactor::poll, it's essentially asking: "Is I/O ready, or should I leave my waker here?"
     pub fn poll(&self, token: Token, cx: &mut Context) -> Poll<std::io::Result<()>> {
         let mut guard = self.statuses.borrow_mut();
         match guard.entry(token) {
             Entry::Vacant(vacant) => {
+                // First time polling: socket isn't ready, so store the waker.
                 vacant.insert(Status::Awaited(cx.waker().clone()));
                 Poll::Pending
             }
             Entry::Occupied(mut occupied) => {
                 match occupied.get() {
                     Status::Awaited(waker) => {
-                        // Check if the new waker is the same, saving a `clone` if it is
+                        // Check if the new waker is the same, saving a `clone` if it is not
+                        // IOW: already waiting. Check if we need to update the waker.
                         if !waker.will_wake(cx.waker()) {
                             occupied.insert(Status::Awaited(cx.waker().clone()));
                         }
                         Poll::Pending
                     }
                     Status::Happened => {
+                        // I/O ready! Clear the status and let the task proceed.
                         occupied.remove();
                         Poll::Ready(Ok(()))
                     }
@@ -166,13 +186,16 @@ impl Reactor {
         }
     }
 
-    // Poll Mio events and wake up tasks
-    // this replaces the `run` function that was executed in a background Reactor thread
+    /// Poll Mio events and wake up tasks
+    /// this replaces the `run` function that was executed in a background Reactor thread
     pub fn poll_mio_events(&self, block: bool) {
         let mut events = Events::with_capacity(1024);
         let timeout = if block {
+            // This tells the OS to block the thread indefinitely until at least one event occurs.
+            // The thread "sleeps" and consumes zero CPU while waiting.
             None
         } else {
+            // This tells the OS to check for any currently available events and return immediately, even if none are found.
             Some(std::time::Duration::from_millis(0))
         };
         // Borrow poll mutably to call poll()
@@ -195,28 +218,23 @@ impl Reactor {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "left for reference on how the previous implementation with Reactor background thread worked"
-)]
-fn run(mut poll: mio::Poll) -> ! {
-    let reactor = Reactor::get();
-    let mut events = Events::with_capacity(1024);
-
-    loop {
-        poll.poll(&mut events, None).unwrap();
-
-        for event in &events {
-            let mut guard = reactor.statuses.borrow_mut();
-
-            let previous = guard.insert(event.token(), Status::Happened);
-
-            if let Some(Status::Awaited(waker)) = previous {
-                waker.wake();
-            }
-        }
-    }
-}
+//
+// Just left for reference on how the previous implementation with Reactor background thread worked
+//
+// fn run(mut poll: mio::Poll) -> ! {
+//     let reactor = Reactor::get();
+//     let mut events = Events::with_capacity(1024);
+//     loop {
+//         poll.poll(&mut events, None).unwrap();
+//         for event in &events {
+//             let mut guard = reactor.statuses.borrow_mut();
+//             let previous = guard.insert(event.token(), Status::Happened);
+//             if let Some(Status::Awaited(waker)) = previous {
+//                 waker.wake();
+//             }
+//         }
+//     }
+// }
 
 // UDPSOCKET
 

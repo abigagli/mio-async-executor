@@ -7,7 +7,7 @@ fn main() {
     // spawners (stored within tasks) are dropped
     drop(spawner);
 
-    executor.run();
+    executor.run_single_threaded();
 }
 
 async fn async_main() {
