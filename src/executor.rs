@@ -119,7 +119,11 @@ pub enum Status {
 }
 
 pub struct Reactor {
-    poll: mio::Poll,
+    // Why RefCell for Poll?
+    // Even if we are on one thread, mio::Poll is designed to be the "owner" of the event loop.
+    // By wrapping it in RefCell, we allow the Executor to borrow it mutably only when it's time to check for events,
+    // while allowing others (like UdpSocket) to borrow it immutably just to get the Registry handle.
+    poll: RefCell<mio::Poll>,
     statuses: RefCell<HashMap<Token, Status>>,
 }
 
@@ -127,7 +131,7 @@ impl Reactor {
     pub fn get() -> &'static Self {
         thread_local! {
             static REACTOR: Reactor = Reactor {
-                poll: mio::Poll::new().unwrap(),
+                poll: RefCell::new(mio::Poll::new().unwrap()),
                 statuses: RefCell::new(HashMap::new()),
             };
         }
@@ -162,6 +166,26 @@ impl Reactor {
         }
     }
 
+    // Poll Mio events and wake up tasks
+    // this replaces the `run` function that was executed in a background Reactor thread
+    pub fn poll_mio_events(&self, block: bool) {
+        let mut events = Events::with_capacity(1024);
+        let timeout = if block {
+            None
+        } else {
+            Some(std::time::Duration::from_millis(0))
+        };
+        // Borrow poll mutably to call poll()
+        self.poll.borrow_mut().poll(&mut events, timeout).unwrap();
+        for event in &events {
+            let mut guard = self.statuses.borrow_mut();
+            let previous = guard.insert(event.token(), Status::Happened);
+            if let Some(Status::Awaited(waker)) = previous {
+                waker.wake();
+            }
+        }
+    }
+
     fn unique_token(&self) -> Token {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -171,6 +195,10 @@ impl Reactor {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "left for reference on how the previous implementation with Reactor background thread worked"
+)]
 fn run(mut poll: mio::Poll) -> ! {
     let reactor = Reactor::get();
     let mut events = Events::with_capacity(1024);
@@ -207,7 +235,7 @@ impl UdpSocket {
         let reactor = Reactor::get();
         let token = reactor.unique_token();
 
-        Reactor::get().poll.registry().register(
+        reactor.poll.borrow_mut().registry().register(
             &mut socket,
             token,
             Interest::READABLE | Interest::WRITABLE,
@@ -243,6 +271,10 @@ impl UdpSocket {
 
 impl Drop for UdpSocket {
     fn drop(&mut self) {
-        let _ = Reactor::get().poll.registry().deregister(&mut self.socket);
+        let _ = Reactor::get()
+            .poll
+            .borrow()
+            .registry()
+            .deregister(&mut self.socket);
     }
 }
