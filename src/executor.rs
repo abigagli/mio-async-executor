@@ -17,6 +17,7 @@ enum ExecutorDo {
 
 pub(crate) struct Task {
     future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    cmds_to_executor: mpsc::SyncSender<ExecutorDo>,
 }
 
 pub struct Executor {
@@ -40,21 +41,11 @@ impl Executor {
                 }
             }
         }
-        // while let Ok(task) = self.todo.recv() {
-        //     let mut future = task.future.lock().unwrap();
-
-        //     // make a context (explained later)
-        //     let waker = Arc::clone(&task).waker();
-        //     let mut context = Context::from_waker(&waker);
-
-        //     // Allow the future some CPU time to make progress
-        //     let _ = future.as_mut().poll(&mut context);
-        // }
     }
     fn poll_task(&mut self, index: usize) {
         // Retrieve the task from the slab using the ID
         if let Some(task) = self.tasks.get_mut(index) {
-            let waker = create_waker(index);
+            let waker = create_waker(index, task.cmds_to_executor.clone());
             let mut context = Context::from_waker(&waker);
             // Poll the future. If it's done, we can remove it from the Slab,
             // effectively dropping the Task and its Future.
@@ -74,6 +65,7 @@ impl Spawner {
     pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
         let task = Task {
             future: Box::pin(future),
+            cmds_to_executor: self.cmds_to_executor.clone(),
         };
 
         self.spawn_task(task)
@@ -91,8 +83,6 @@ pub fn new_executor_spawner() -> (Executor, Spawner) {
 
     let (cmds_sender, todo_queue) = mpsc::sync_channel(MAX_QUEUED_TASKS);
 
-    // Initialize the global sender for wakers
-    let _ = GLOBAL_SENDER.set(cmds_sender.clone());
     (
         Executor {
             tasks: slab::Slab::new(),
@@ -106,27 +96,57 @@ pub fn new_executor_spawner() -> (Executor, Spawner) {
 
 // -- WAKER
 
-static GLOBAL_SENDER: OnceLock<mpsc::SyncSender<ExecutorDo>> = OnceLock::new();
+// WakerData package to be stored in the RawWaker's data pointer
+struct WakerData {
+    index: usize,
+    cmds_to_executor: mpsc::SyncSender<ExecutorDo>,
+}
 const WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
-    |ptr| RawWaker::new(ptr, &WAKER_VTABLE), // clone: just copy the index pointer
+    // clone
     |ptr| {
-        // wake
-        let index = ptr as usize;
-        if let Some(sender) = GLOBAL_SENDER.get() {
-            let _ = sender.send(ExecutorDo::Wake(index));
-        }
+        // Must produce a new, independent RawWaker
+        // We create a completely new Box. If you clone a Waker you now have two separate
+        // heap allocations. Dropping one does not affect the other.
+        let data = unsafe { &*(ptr as *const WakerData) }; // 1. Peek at the existing data
+        let cloned_data = Box::new(WakerData {
+            // 2. Create a brand new heap allocation
+            index: data.index,
+            cmds_to_executor: data.cmds_to_executor.clone(),
+        });
+        RawWaker::new(Box::into_raw(cloned_data) as *const (), &WAKER_VTABLE) // 3. Hand over new pointer
     },
+    // wake
     |ptr| {
-        // wake_by_ref
-        let index = ptr as usize;
-        if let Some(sender) = GLOBAL_SENDER.get() {
-            let _ = sender.send(ExecutorDo::Wake(index));
-        }
+        // Must wake the task AND consume the waker.
+        // We call `Box::from_raw` to reclaim ownership: by using `Box::from_raw`, we ensure that the memory is deallocated when the Box goes out of scope.
+        let data = unsafe { Box::from_raw(ptr as *mut WakerData) }; // 1. Reclaim ownership
+        let _ = data.cmds_to_executor.send(ExecutorDo::Wake(data.index));
+        // 2. Function ends, `data` (the Box) goes out of scope and is DEALLOCATED.
     },
-    |_| {}, // drop: nothing to do for a usize
+    // wake_by_ref
+    |ptr| {
+        // Must wake the task but NOT consume the waker.
+        // We never call `Box::from_raw`. We just peek at the pointer to get the sender and index.
+        // The Waker remains valid for future use.
+        let data = unsafe { &*(ptr as *const WakerData) }; // 1. Access as a reference (peek at the existing data)
+        let _ = data.cmds_to_executor.send(ExecutorDo::Wake(data.index));
+        // 2. No ownership was reclaimed, so no deallocation happens.
+    },
+    // drop
+    |ptr| {
+        // Same as `wake`, but we don't send a message to the executor.
+        let _ = unsafe { Box::from_raw(ptr as *mut WakerData) }; // 1. Reclaim ownership
+
+        // 2. `Box` is dropped immediately, memory is freed.
+    },
 );
-fn create_waker(index: usize) -> Waker {
-    let ptr = index as *const ();
+
+fn create_waker(index: usize, cmds_to_executor: mpsc::SyncSender<ExecutorDo>) -> Waker {
+    let data = Box::new(WakerData {
+        index,
+        cmds_to_executor,
+    });
+    let ptr = Box::into_raw(data) as *const ();
     unsafe { Waker::from_raw(RawWaker::new(ptr, &WAKER_VTABLE)) }
 }
 
