@@ -7,3 +7,4 @@ edition = "2021"
 
 [dependencies]
 mio = { version = "0.8.10", features = [ "net", "os-poll" ] }
+slab = "0.4.11"

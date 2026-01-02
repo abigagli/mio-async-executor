@@ -4,109 +4,130 @@ use std::{
     io::ErrorKind,
     net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{mpsc, Mutex, OnceLock},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
 use mio::{Events, Interest, Registry, Token};
 
+enum ExecutorDo {
+    NewTask(Task),
+    Wake(usize),
+}
+
 pub(crate) struct Task {
-    future: Mutex<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
-    spawner: Spawner,
+    future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
 }
 
 pub struct Executor {
-    ready_queue: mpsc::Receiver<Arc<Task>>,
+    tasks: slab::Slab<Task>,
+    todo: mpsc::Receiver<ExecutorDo>,
 }
 
 impl Executor {
-    pub fn run(&self) {
-        while let Ok(task) = self.ready_queue.recv() {
-            let mut future = task.future.lock().unwrap();
+    pub fn run(&mut self) {
+        while let Ok(msg) = self.todo.recv() {
+            match msg {
+                ExecutorDo::NewTask(task) => {
+                    // 1. Assign a unique ID to the task by inserting it into the Slab
+                    let index = self.tasks.insert(task);
+                    // 2. Poll it for the first time
+                    self.poll_task(index);
+                }
+                ExecutorDo::Wake(index) => {
+                    // 3. A waker signaled that this task is ready to make progress
+                    self.poll_task(index);
+                }
+            }
+        }
+        // while let Ok(task) = self.todo.recv() {
+        //     let mut future = task.future.lock().unwrap();
 
-            // make a context (explained later)
-            let waker = Arc::clone(&task).waker();
+        //     // make a context (explained later)
+        //     let waker = Arc::clone(&task).waker();
+        //     let mut context = Context::from_waker(&waker);
+
+        //     // Allow the future some CPU time to make progress
+        //     let _ = future.as_mut().poll(&mut context);
+        // }
+    }
+    fn poll_task(&mut self, index: usize) {
+        // Retrieve the task from the slab using the ID
+        if let Some(task) = self.tasks.get_mut(index) {
+            let waker = create_waker(index);
             let mut context = Context::from_waker(&waker);
-
-            // Allow the future some CPU time to make progress
-            let _ = future.as_mut().poll(&mut context);
+            // Poll the future. If it's done, we can remove it from the Slab,
+            // effectively dropping the Task and its Future.
+            if task.future.as_mut().poll(&mut context).is_ready() {
+                self.tasks.remove(index);
+            }
         }
     }
 }
 
 #[derive(Clone)]
 pub struct Spawner {
-    task_sender: mpsc::SyncSender<Arc<Task>>,
+    cmds_to_executor: mpsc::SyncSender<ExecutorDo>,
 }
 
 impl Spawner {
     pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        let task = Arc::new(Task {
-            future: Mutex::new(Box::pin(future)),
-            spawner: self.clone(),
-        });
+        let task = Task {
+            future: Box::pin(future),
+        };
 
         self.spawn_task(task)
     }
 
-    pub(crate) fn spawn_task(&self, task: Arc<Task>) {
-        self.task_sender.send(task).expect("too many tasks queued");
+    pub(crate) fn spawn_task(&self, task: Task) {
+        self.cmds_to_executor
+            .send(ExecutorDo::NewTask(task))
+            .expect("too many tasks queued");
     }
 }
 
 pub fn new_executor_spawner() -> (Executor, Spawner) {
     const MAX_QUEUED_TASKS: usize = 10_000;
 
-    let (task_sender, ready_queue) = mpsc::sync_channel(MAX_QUEUED_TASKS);
+    let (cmds_sender, todo_queue) = mpsc::sync_channel(MAX_QUEUED_TASKS);
 
-    (Executor { ready_queue }, Spawner { task_sender })
+    // Initialize the global sender for wakers
+    let _ = GLOBAL_SENDER.set(cmds_sender.clone());
+    (
+        Executor {
+            tasks: slab::Slab::new(),
+            todo: todo_queue,
+        },
+        Spawner {
+            cmds_to_executor: cmds_sender,
+        },
+    )
 }
 
 // -- WAKER
 
-fn clone(ptr: *const ()) -> RawWaker {
-    let original: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
-
-    // Increment the inner counter of the arc.
-    let cloned = original.clone();
-
-    // now forget the Arc<Task> so the refcount isn't decremented
-    std::mem::forget(original);
-    std::mem::forget(cloned);
-
-    RawWaker::new(ptr, &Task::WAKER_VTABLE)
-}
-
-fn drop(ptr: *const ()) {
-    let _: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
-}
-
-fn wake(ptr: *const ()) {
-    let arc: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
-    let spawner = arc.spawner.clone();
-
-    spawner.spawn_task(arc);
-}
-
-fn wake_by_ref(ptr: *const ()) {
-    let arc: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
-
-    arc.spawner.spawn_task(arc.clone());
-
-    // we don't actually have ownership of this arc value
-    // therefore we must not drop `arc`
-    std::mem::forget(arc)
-}
-
-impl Task {
-    const WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-
-    pub fn waker(self: Arc<Self>) -> Waker {
-        let opaque_ptr = Arc::into_raw(self) as *const ();
-        let vtable = &Self::WAKER_VTABLE;
-
-        unsafe { Waker::from_raw(RawWaker::new(opaque_ptr, vtable)) }
-    }
+static GLOBAL_SENDER: OnceLock<mpsc::SyncSender<ExecutorDo>> = OnceLock::new();
+const WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    |ptr| RawWaker::new(ptr, &WAKER_VTABLE), // clone: just copy the index pointer
+    |ptr| {
+        // wake
+        let index = ptr as usize;
+        if let Some(sender) = GLOBAL_SENDER.get() {
+            let _ = sender.send(ExecutorDo::Wake(index));
+        }
+    },
+    |ptr| {
+        // wake_by_ref
+        let index = ptr as usize;
+        if let Some(sender) = GLOBAL_SENDER.get() {
+            let _ = sender.send(ExecutorDo::Wake(index));
+        }
+    },
+    |_| {}, // drop: nothing to do for a usize
+);
+fn create_waker(index: usize) -> Waker {
+    let ptr = index as *const ();
+    unsafe { Waker::from_raw(RawWaker::new(ptr, &WAKER_VTABLE)) }
 }
 
 // REACTOR

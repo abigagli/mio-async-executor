@@ -1,7 +1,7 @@
 mod executor;
 
 fn main() {
-    let (executor, spawner) = executor::new_executor_spawner();
+    let (mut executor, spawner) = executor::new_executor_spawner();
     spawner.spawn(async_main());
     // Drop this spawner, so that the `run` method can stop as soon as all other
     // spawners (stored within tasks) are dropped
