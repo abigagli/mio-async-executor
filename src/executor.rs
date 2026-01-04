@@ -2,6 +2,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     future::Future,
     io::ErrorKind,
+    mem::ManuallyDrop,
     net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
     sync::{mpsc, Arc, Mutex, OnceLock},
@@ -64,6 +65,7 @@ pub fn new_executor_spawner() -> (Executor, Spawner) {
 
 // -- WAKER
 
+#[cfg(false)]
 fn clone(ptr: *const ()) -> RawWaker {
     let original: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
 
@@ -74,6 +76,34 @@ fn clone(ptr: *const ()) -> RawWaker {
     std::mem::forget(original);
     std::mem::forget(cloned);
 
+    RawWaker::new(ptr, &Task::WAKER_VTABLE)
+}
+
+/// Clone a RawWaker by creating a new Arc reference to the same Task. (i.e. just increase reference count)
+/// This is used by the Waker to create new wakers that reference the same task.
+fn clone(ptr: *const ()) -> RawWaker {
+    // We need to first "reify" the Arc from the raw pointer,
+    // which means converting the raw pointer back into an Arc<Task>
+    // but we also wrap it in ManuallyDrop to prevent it from being dropped
+    // when we leave this scope
+    let original = unsafe { ManuallyDrop::new(Arc::from_raw(ptr as *const Task)) };
+    let original_refcount = dbg!(Arc::strong_count(&original));
+
+    // Just bump up the reference count to create a new RawWaker
+    {
+        let cloned = ManuallyDrop::new(Arc::clone(&original));
+        let cloned_refcount = Arc::strong_count(&cloned);
+
+        assert_eq!(original_refcount + 1, cloned_refcount);
+    }
+    // Alternatively:
+    // While ManuallyDrop::new(Arc::clone(&original)) works perfectly,
+    // you will sometimes see people use Arc::into_raw for the final hand-off
+    // to be even more explicit that the Arc has been converted back into a "floating" reference:
+    // {
+    //     // Increment count and immediately turn back into a raw pointer to "leak" it
+    //     let _ = Arc::into_raw(Arc::clone(&original));
+    // }
     RawWaker::new(ptr, &Task::WAKER_VTABLE)
 }
 
@@ -88,6 +118,7 @@ fn wake(ptr: *const ()) {
     spawner.spawn_task(arc);
 }
 
+#[cfg(false)]
 fn wake_by_ref(ptr: *const ()) {
     let arc: Arc<Task> = unsafe { Arc::from_raw(ptr as _) };
 
@@ -96,6 +127,16 @@ fn wake_by_ref(ptr: *const ()) {
     // we don't actually have ownership of this arc value
     // therefore we must not drop `arc`
     std::mem::forget(arc)
+}
+
+fn wake_by_ref(ptr: *const ()) {
+    // 1. Reify the Arc from the raw pointer, but immediately wrap it
+    //    in ManuallyDrop so it never gets dropped at the end of this scope.
+    let arc = unsafe { ManuallyDrop::new(Arc::from_raw(ptr as *const Task)) };
+    // 2. We can use it normally because ManuallyDrop implements Deref
+    arc.spawner.spawn_task(Arc::clone(&arc));
+
+    // No need for mem::forget(arc) here!
 }
 
 impl Task {
