@@ -80,10 +80,22 @@ pub fn new_executor_spawner() -> (Executor, Spawner) {
 }
 
 // REACTOR
+// NOTE: Handling Reactor - Executor Race condition:
+// The Problem: Event Arrival vs. Waker Registration Timing
+// The fundamental issue is that OS events and future polling happen asynchronously on different threads,
+// and their timing is unpredictable.
+
+// We need to handle the situation where
+// The OS event arrived right after the socket returning WouldBlock and before the future registering its waker.
+// The reactor saw no waker to wake, so it did nothing.
+// The future then registered its waker and went to sleep—but the event already happened and won't happen again.
+// The future is now stuck forever.
+// By storing Status::Happened, the reactor "remembers" that the event occurred.
+// When the future finally gets around to registering, it sees Happened and knows it can proceed immediately.
 
 pub enum Status {
-    Awaited(Waker),
-    Happened,
+    Awaited(Waker), // "A future is waiting for this event"
+    Happened,       // "The event already occurred, but now one was waiting"
 }
 
 pub struct Reactor {
@@ -115,19 +127,37 @@ impl Reactor {
         let mut guard = self.statuses.lock().unwrap();
         match guard.entry(token) {
             Entry::Vacant(vacant) => {
+                // Path A: No event yet, register waker and wait
                 vacant.insert(Status::Awaited(cx.waker().clone()));
                 Poll::Pending
             }
             Entry::Occupied(mut occupied) => {
                 match occupied.get() {
                     Status::Awaited(waker) => {
-                        // Check if the new waker is the same, saving a `clone` if it is
+                        // Path B: Already waiting (update waker if needed)
+                        // NOTE: This branch never matches in this implementation
+                        // Let's trace the lifecycle of a single I/O operation:
+                        //
+                        // First poll: HashMap is Vacant → inserts Awaited(waker) → returns Pending
+                        // Event happens: Reactor replaces Awaited with Happened, wakes the future
+                        // Second poll: HashMap contains Happened → removes it → returns Ready
+                        // Operation completes: The poll_fn future resolves
+                        // The key observation: between step 1 and step 3, the future is not polled again for this token.
+                        // The only way to reach step 3 is by being woken, and being woken means the reactor already replaced Awaited with Happened.
+
+                        // So the sequence is ALWAYS:
+                        // Vacant → Awaited → Happened → Removed
+                        // And NEVER:
+                        // Awaited → Awaited (same token, different poll)
+
+                        // Check if the new waker is the same, and avoid inserting it, saving a `clone`, if it is
                         if !waker.will_wake(cx.waker()) {
                             occupied.insert(Status::Awaited(cx.waker().clone()));
                         }
                         Poll::Pending
                     }
                     Status::Happened => {
+                        // Path C: Event already happened! Proceed immediately
                         occupied.remove();
                         Poll::Ready(Ok(()))
                     }
@@ -155,8 +185,10 @@ fn run(mut poll: mio::Poll) -> ! {
         for event in &events {
             let mut guard = reactor.statuses.lock().unwrap();
 
+            // Always mark as Happened, regardless of current state...
             let previous = guard.insert(event.token(), Status::Happened);
 
+            //... But if someone was waiting, wake them!
             if let Some(Status::Awaited(waker)) = previous {
                 waker.wake();
             }
